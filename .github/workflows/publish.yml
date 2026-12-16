@@ -1,0 +1,99 @@
+name: Verify and publish Windows releases
+
+on:
+  push:
+    branches: ['incoming/*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify the public download or prepare a new installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          version='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+          [[ "$GITHUB_REF_NAME" =~ ^incoming/(check|v$version)-[0-9]+-[0-9]+$ ]]
+          mode="${BASH_REMATCH[1]}"
+          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          [[ "$latest" =~ ^v$version$ ]]
+          if [[ "$mode" == check ]]; then
+            tag="$latest"
+            mkdir payload
+            curl -fsSL --retry 3 "https://github.com/$GH_REPO/releases/latest/download/update.json" -o payload/update.json
+          else
+            tag="$mode"
+            [[ "$tag" != "$latest" && "$(printf '%s\n' "$tag" "$latest" | sort -V | tail -1)" == "$tag" ]] ||
+              { echo 'A new release must be newer than Latest' >&2; exit 1; }
+          fi
+          name="Yuelan-Setup-${tag#v}-x64.exe"
+          url="https://github.com/$GH_REPO/releases/download/$tag"
+          if [[ "$mode" == check ]]; then
+            for file in "$name" SHA256SUMS.txt; do
+              curl -fsSL --retry 3 "$url/$file" -o "payload/$file"
+            done
+          else
+            cat payload/part-[0-9][0-9][0-9] > "payload/$name"
+          fi
+          cd payload
+          test -s "$name"
+          hash=$(sha256sum "$name" | cut -d' ' -f1)
+          [[ "$(tr -d '\r' < SHA256SUMS.txt)" == "$hash  $name" ]]
+          jq -e --arg v "${tag#v}" --arg url "$url/$name" --arg hash "$hash" '
+            .version == $v and .downloadUrl == $url and .sha256 == $hash and
+            (.notes | type == "array" and length > 0 and all(.[]; type == "string" and length > 0))
+          ' update.json
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "INSTALLER=$name" >> "$GITHUB_ENV"
+          echo "Verified $tag · SHA-256 $hash" >> "$GITHUB_STEP_SUMMARY"
+      - name: Create draft and upload the three verified files
+        if: "!startsWith(github.ref_name, 'incoming/check-')"
+        working-directory: payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -r '.notes[] | "- " + .' update.json > notes.md
+          printf '\nWindows x64 安装包为 %s。首次安装或从 v1.4.1 及更早版本升级时，请下载并运行安装包。\n' "$INSTALLER" >> notes.md
+          gh release create "$TAG" --draft --target main --title "阅岚 Yuelan $TAG" \
+            --notes-file notes.md "$INSTALLER" SHA256SUMS.txt update.json
+      - name: Verify GitHub asset digests before making a draft public
+        working-directory: payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          id=$(gh release view "$TAG" --json databaseId --jq .databaseId)
+          gh api "repos/$GH_REPO/releases/$id" > release.json
+          jq -e --arg tag "$TAG" '.tag_name == $tag and (.assets | length == 3)' release.json
+          for file in "$INSTALLER" SHA256SUMS.txt update.json; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            jq -e --arg name "$file" --arg digest "$digest" \
+              'any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)' release.json
+          done
+          if [[ "$GITHUB_REF_NAME" != incoming/check-* ]]; then
+            jq -e '.draft and (.prerelease | not)' release.json
+            gh api --method PATCH "repos/$GH_REPO/releases/$id" -F draft=false -f make_latest=true --jq .html_url
+          fi
+      - name: Remove this delivery branch
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^incoming/[a-z0-9.-]+$ ]]
+          ref="repos/$GH_REPO/git/ref/heads/$GITHUB_REF_NAME"
+          [[ "$(gh api "$ref" --jq .object.sha)" == "$GITHUB_SHA" ]]
+          gh api --method DELETE "repos/$GH_REPO/git/refs/heads/$GITHUB_REF_NAME"
