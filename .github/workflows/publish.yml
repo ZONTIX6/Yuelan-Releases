@@ -69,7 +69,7 @@ jobs:
           set -euo pipefail
           jq -r '.notes[] | "- " + .' update.json > notes.md
           printf '\nWindows x64 安装包为 %s。首次安装或从 v1.4.1 及更早版本升级时，请下载并运行安装包。\n' "$INSTALLER" >> notes.md
-          gh release create "$TAG" --draft --target main --title "阅岚 Yuelan $TAG" \
+          gh release create "$TAG" --draft --target main --title "星笺 Starleaf $TAG" \
             --notes-file notes.md "$INSTALLER" SHA256SUMS.txt update.json
       - name: Verify GitHub asset digests before making a draft public
         working-directory: payload
